@@ -46,6 +46,7 @@ BOOL needToClick;
 typedef NS_ENUM (NSInteger, TouchType) {
    zero,
    one,
+    two,
    multi
 };
 TouchType state = zero;
@@ -56,7 +57,7 @@ double lastClickTime = 0;
 #pragma mark Implementation
 
 @implementation Controller {
-  NSTimer* _restartTimer;
+    
 }
 
 - (void)start
@@ -71,6 +72,7 @@ double lastClickTime = 0;
       MTDeviceRef device = (MTDeviceRef)[deviceList objectAtIndex:i];
       if  (!MTDeviceIsBuiltIn(device)) {
           magicMouse = device;
+          
       }
   }
   if (magicMouse == NULL) return;
@@ -104,7 +106,7 @@ double lastClickTime = 0;
     /// Iterate through all the existing entries to arm the notification.
     io_object_t item;
     while ((item = IOIteratorNext(handle))) {
-      CFRelease(item);
+      //CFRelease(item);
     }
   }
   
@@ -116,13 +118,20 @@ double lastClickTime = 0;
 /// Schedule app to be restarted, if a restart is pending, delay it.
 - (void)scheduleRestart:(NSTimeInterval)delay
 {
-  [_restartTimer invalidate]; // Invalidate any existing timer.
-  
-  _restartTimer = [NSTimer scheduledTimerWithTimeInterval:delay
-                                                  repeats:NO
-                                                    block:^(NSTimer* timer) {
-                                                      [self start];
-                                                    }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self start];
+    });
+    
+//  if (_restartTimer) {  // Invalidate any existing timer.
+//        [_restartTimer invalidate];
+//      _restartTimer = nil;
+//  }
+//
+//  _restartTimer = [NSTimer scheduledTimerWithTimeInterval:delay
+//                                                  repeats:NO
+//                                                    block:^(NSTimer* timer) {
+//                                                      [self start];
+//                                                    }];
 }
 
 // Callback for system wake up. This restarts the app to initialize callbacks.
@@ -133,75 +142,94 @@ double lastClickTime = 0;
 
 // mulittouch callback, see what is touched. If 3 are on the mouse set
 // threedowns, else unset threedowns.
-int touchCallback(int device, Finger* data, int nFingers, double timestamp,
-                  int frame)
-{
-  NSAutoreleasePool* pool = [[NSAutoreleasePool alloc] init];
-  
-  switch (state) {
-    case zero:
-      if (nFingers == 1) {
-        state = one;
-        touchStartTime = timestamp;
-        Finger* f = &data[0];
-        touchStartX = f->normalized.pos.x;
-        touchStartY = f->normalized.pos.y;
-      } else if (nFingers > 1) {
-        state = multi;
-      }
-      break;
-    case multi:
-      if (nFingers == 0) {
-        state = zero;
-        touchStartTime = 0;
-      }
-      // if nFingers == 1, we stay here waiting for nFingers == 0
-      break;
-    case one:
-      if (nFingers == 0) {
-        state = zero;
-        double deltaTime = timestamp - touchStartTime;
-        touchStartTime = 0;
-        
-        // confirm it's a tap event, rather than long click or swipe
-        if (deltaTime > 0.3f) break;
-        
-        float deltaSwipe = ABS(touchStartX - touchEndX) + ABS(touchStartY - touchEndY);
-        if (deltaSwipe > 0.1f) break;
-    
-        // trigger click event
-        CGPoint pointerLocation = CGEventGetLocation(CGEventCreate(NULL));
-        if (touchEndX < 0.4f) { // left click
-          bool isDoubleClick = (timestamp - lastClickTime) < 0.3f;
-          lastClickTime = timestamp;
-          CGEventRef clickEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, pointerLocation, kCGMouseButtonLeft);
-          CGEventSetIntegerValueField(clickEvent, kCGMouseEventClickState, isDoubleClick ? 2 : 1);
-          CGEventPost(kCGHIDEventTap, clickEvent);
-          CGEventSetType(clickEvent, kCGEventLeftMouseUp);
-          CGEventPost(kCGHIDEventTap, clickEvent);
-          CFRelease(clickEvent);
-        } else if (touchEndX > 0.5f) { // right click
-          CGEventRef clickEvent = CGEventCreateMouseEvent(NULL, kCGEventRightMouseDown, pointerLocation, kCGMouseButtonRight);
-          CGEventPost(kCGHIDEventTap, clickEvent);
-          CGEventSetType(clickEvent, kCGEventRightMouseUp);
-          CGEventPost(kCGHIDEventTap, clickEvent);
-          CFRelease(clickEvent);
-        }
-      } else if (nFingers > 1) {
-        state = multi;
-      } else {
-        Finger* f = &data[0];
-        touchEndX = f->normalized.pos.x;
-        touchEndY = f->normalized.pos.y;
-      }
-      break;
-    default:
-      break;
-  }
-  
-  [pool release];
-  return 0;
-}
+//int touchCallback(int device, Finger* data, int nFingers, double timestamp,
+//                  int frame)
+//{
+//  @autoreleasepool {
+//  
+//  switch (state) {
+//    case zero:
+//      if (nFingers == 1) {
+//        state = one;
+//        touchStartTime = timestamp;
+//        Finger* f = &data[0];
+//        touchStartX = f->normalized.pos.x;
+//        touchStartY = f->normalized.pos.y;
+//      } else if (nFingers > 1) {
+//        state = multi;
+//      }
+//      break;
+//    case multi:
+//      if (nFingers == 0) {
+//        state = zero;
+//        touchStartTime = 0;
+//      }
+//      // if nFingers == 1, we stay here waiting for nFingers == 0
+//      break;
+//    case one:
+//      if (nFingers == 0) {
+//        state = zero;
+//        double deltaTime = timestamp - touchStartTime;
+//        touchStartTime = 0;
+//        
+//        // confirm it's a tap event, rather than long click or swipe
+//        if (deltaTime > 0.3f) break;
+//        
+//        float deltaSwipe = ABS(touchStartX - touchEndX) + ABS(touchStartY - touchEndY);
+//        if (deltaSwipe > 0.1f) break;
+//    
+//        // trigger click event
+//        CGPoint pointerLocation = CGEventGetLocation(CGEventCreate(NULL));
+//        if (touchEndX < 0.4f) { // left click
+//          bool isDoubleClick = (timestamp - lastClickTime) < 0.3f;
+//          lastClickTime = timestamp;
+//            if (isDoubleClick) {
+//                    // Double-tap detected → Generate double-click event for text selection
+//                    CGEventRef clickEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, pointerLocation, kCGMouseButtonLeft);
+//                    CGEventSetIntegerValueField(clickEvent, kCGMouseEventClickState, 2); // Double-click
+//                CGEventSetIntegerValueField(clickEvent, kCGMouseEventPressure, 1);
+//                    CGEventPost(kCGHIDEventTap, clickEvent);
+//                    
+//                    CGEventSetType(clickEvent, kCGEventLeftMouseUp);
+//                    CGEventPost(kCGHIDEventTap, clickEvent);
+//
+//                    CFRelease(clickEvent);
+//                  } else {
+//                    // Single tap → Normal click event
+//                    CGEventRef clickEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, pointerLocation, kCGMouseButtonLeft);
+//                    CGEventSetIntegerValueField(clickEvent, kCGMouseEventClickState, 1);
+//                    CGEventPost(kCGHIDEventTap, clickEvent);
+//                    
+//                    CGEventSetType(clickEvent, kCGEventLeftMouseUp);
+//                    CGEventPost(kCGHIDEventTap, clickEvent);
+//
+//                    CFRelease(clickEvent);
+//                  }
+//        } else if (touchEndX > 0.5f) { // right click
+//          CGEventRef clickEvent = CGEventCreateMouseEvent(NULL, kCGEventRightMouseDown, pointerLocation, kCGMouseButtonRight);
+//          CGEventPost(kCGHIDEventTap, clickEvent);
+//          CGEventSetType(clickEvent, kCGEventRightMouseUp);
+//          CGEventPost(kCGHIDEventTap, clickEvent);
+//          CFRelease(clickEvent);
+//        }
+//      } else if (nFingers > 1) {
+//        state = multi;
+//      } else {
+//          Finger* f = &data[0];
+//          touchEndX = f->normalized.pos.x;
+//          touchEndY = f->normalized.pos.y;
+//          
+////          NSLog(@"touchX,Y: %f, %f ",touchEndX, touchEndY);
+////          NSLog(@"mm   X,Y: %f, %f ",f->mm.pos.x, f->mm.pos.y);
+//      }
+//      break;
+//    default:
+//      break;
+//  }
+//  
+//  }
+//  return 0;
+//}
 
 /// Callback when a multitouch device is added.
 void multitouchDeviceAddedCallback(void* _controller,
@@ -210,7 +238,7 @@ void multitouchDeviceAddedCallback(void* _controller,
   /// Loop through all the returned items.
   io_object_t item;
   while ((item = IOIteratorNext(iterator))) {
-    CFRelease(item);
+    //CFRelease(item);
   }
   
   NSLog(@"Multitouch device added, restarting...");
@@ -228,6 +256,190 @@ void displayReconfigurationCallBack(CGDirectDisplayID display, CGDisplayChangeSu
   }
 }
 
+#pragma mark Globals
 
+// Add these new global variables
+BOOL selectionDragMode = NO;
+CGPoint selectionStartPosition;
+double dragActivationTime = 0;
+double dragTimeout = 1.0; // Timeout for drag mode in seconds
+
+// Modify the touchCallback function in your implementation
+int touchCallback(int device, Finger* data, int nFingers, double timestamp,
+                  int frame)
+{
+  @autoreleasepool {
+  
+  switch (state) {
+    case zero:
+      if (nFingers == 1) {
+        state = one;
+        touchStartTime = timestamp;
+        Finger* f = &data[0];
+        touchStartX = f->normalized.pos.x;
+        touchStartY = f->normalized.pos.y;
+      } else if (nFingers == 2) {
+        // Handle right click immediately for two fingers
+        CGPoint pointerLocation = CGEventGetLocation(CGEventCreate(NULL));
+        CGEventRef clickEvent = CGEventCreateMouseEvent(NULL, kCGEventRightMouseDown, pointerLocation, kCGMouseButtonRight);
+        CGEventPost(kCGHIDEventTap, clickEvent);
+        CGEventSetType(clickEvent, kCGEventRightMouseUp);
+        CGEventPost(kCGHIDEventTap, clickEvent);
+        CFRelease(clickEvent);
+        
+        state = multi;
+      } else if (nFingers > 2) {
+        state = multi;
+      }
+      break;
+    case multi:
+      if (nFingers == 0) {
+        state = zero;
+        touchStartTime = 0;
+        
+        // Exit selection mode if active
+        if (selectionDragMode) {
+          CGPoint currentPosition = CGEventGetLocation(CGEventCreate(NULL));
+          CGEventRef mouseUp = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp,
+                                                     currentPosition, kCGMouseButtonLeft);
+          CGEventPost(kCGHIDEventTap, mouseUp);
+          CFRelease(mouseUp);
+          selectionDragMode = NO;
+        }
+      }
+      break;
+    case one:
+      if (nFingers == 0) {
+        state = zero;
+        double deltaTime = timestamp - touchStartTime;
+        touchStartTime = 0;
+        
+        // End selection drag mode if active
+        if (selectionDragMode) {
+          CGPoint currentPosition = CGEventGetLocation(CGEventCreate(NULL));
+          CGEventRef mouseUp = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp,
+                                                     currentPosition, kCGMouseButtonLeft);
+          CGEventPost(kCGHIDEventTap, mouseUp);
+          CFRelease(mouseUp);
+          selectionDragMode = NO;
+          // Skip the tap processing since we were in selection mode
+          break;
+        }
+        
+        // Regular tap processing for clicks
+        if (deltaTime > 0.3f) break;
+        
+        float deltaSwipe = ABS(touchStartX - touchEndX) + ABS(touchStartY - touchEndY);
+        if (deltaSwipe > 0.1f) break;
+    
+        // Get current pointer location
+        CGPoint pointerLocation = CGEventGetLocation(CGEventCreate(NULL));
+        
+        // One finger = left click
+        bool isDoubleClick = (timestamp - lastClickTime) < 0.3f;
+        lastClickTime = timestamp;
+        
+        if (isDoubleClick) {
+          // Double-tap detected → Generate double-click event for text selection
+          CGEventRef clickEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, pointerLocation, kCGMouseButtonLeft);
+          CGEventSetIntegerValueField(clickEvent, kCGMouseEventClickState, 2); // Double-click
+          CGEventSetIntegerValueField(clickEvent, kCGMouseEventPressure, 1);
+          CGEventPost(kCGHIDEventTap, clickEvent);
+          
+          CGEventSetType(clickEvent, kCGEventLeftMouseUp);
+          CGEventPost(kCGHIDEventTap, clickEvent);
+          
+          CFRelease(clickEvent);
+          
+          // Initiate selection drag mode after double click
+          selectionStartPosition = pointerLocation;
+          selectionDragMode = YES;
+          dragActivationTime = timestamp;
+          
+          // Send mouse down to start the selection
+          CGEventRef mouseDown = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown,
+                                                      pointerLocation, kCGMouseButtonLeft);
+          CGEventPost(kCGHIDEventTap, mouseDown);
+          CFRelease(mouseDown);
+          
+          // Create a timer to check mouse movement for selection
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+              [NSTimer scheduledTimerWithTimeInterval:0.05
+                                              repeats:YES
+                                                block:^(NSTimer *timer) {
+                  if (!selectionDragMode) {
+                      [timer invalidate];
+                      return;
+                  }
+                  
+                  // Check if we've exceeded the drag timeout
+                  if (CFAbsoluteTimeGetCurrent() - dragActivationTime > dragTimeout) {
+                      // Cancel the selection mode
+                      CGPoint currentPos = CGEventGetLocation(CGEventCreate(NULL));
+                      CGEventRef cancelEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp,
+                                                                    currentPos, kCGMouseButtonLeft);
+                      CGEventPost(kCGHIDEventTap, cancelEvent);
+                      CFRelease(cancelEvent);
+                      selectionDragMode = NO;
+                      [timer invalidate];
+                      return;
+                  }
+                  
+                  // Get current mouse position
+                  CGPoint currentPos = CGEventGetLocation(CGEventCreate(NULL));
+                  
+                  // Check if mouse has moved enough to trigger drag
+                  if (selectionDragMode) {
+                      // Create and post a drag event
+                      CGEventRef dragEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDragged,
+                                                                  currentPos, kCGMouseButtonLeft);
+                      CGEventPost(kCGHIDEventTap, dragEvent);
+                      CFRelease(dragEvent);
+                  }
+              }];
+          });
+        } else {
+          // Single tap - just a regular left click
+          CGEventRef clickEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, pointerLocation, kCGMouseButtonLeft);
+          CGEventPost(kCGHIDEventTap, clickEvent);
+          CGEventSetType(clickEvent, kCGEventLeftMouseUp);
+          CGEventPost(kCGHIDEventTap, clickEvent);
+          CFRelease(clickEvent);
+        }
+      } else if (nFingers == 2) {
+        // Two fingers = right click
+        CGPoint pointerLocation = CGEventGetLocation(CGEventCreate(NULL));
+        CGEventRef clickEvent = CGEventCreateMouseEvent(NULL, kCGEventRightMouseDown, pointerLocation, kCGMouseButtonRight);
+        CGEventPost(kCGHIDEventTap, clickEvent);
+        CGEventSetType(clickEvent, kCGEventRightMouseUp);
+        CGEventPost(kCGHIDEventTap, clickEvent);
+        CFRelease(clickEvent);
+        
+        state = multi;
+      } else if (nFingers > 2) {
+        state = multi;
+        
+        // Exit selection mode if active
+        if (selectionDragMode) {
+          CGPoint currentPosition = CGEventGetLocation(CGEventCreate(NULL));
+          CGEventRef mouseUp = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp,
+                                                    currentPosition, kCGMouseButtonLeft);
+          CGEventPost(kCGHIDEventTap, mouseUp);
+          CFRelease(mouseUp);
+          selectionDragMode = NO;
+        }
+      } else {
+          Finger* f = &data[0];
+          touchEndX = f->normalized.pos.x;
+          touchEndY = f->normalized.pos.y;
+      }
+      break;
+    default:
+      break;
+  }
+  
+  }
+  return 0;
+}
 
 @end

@@ -13,9 +13,11 @@
 
 - (void)openWebsite:(id)sender
 {
-  NSURL* url = [NSURL
-                URLWithString:@"https://github.com/larabr/TapToClick"];
-  [[NSWorkspace sharedWorkspace] openURL:url];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Free Use";
+    alert.informativeText = @"Based on https://github.com/larabr/TapToClick.";
+    [alert addButtonWithTitle:@"OK"];
+    [alert runModal];
 }
 
 - (void)actionQuit:(id)sender

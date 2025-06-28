@@ -160,7 +160,7 @@
 				LastUpgradeCheck = 1240;
 				TargetAttributes = {
 					8D1107260486CEB800E47090 = {
-						DevelopmentTeam = 8638U66227;
+						DevelopmentTeam = 78C742RQ6P;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -219,7 +219,7 @@
 				COMBINE_HIDPI_IMAGES = YES;
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 31012021;
-				DEVELOPMENT_TEAM = 8638U66227;
+				DEVELOPMENT_TEAM = 78C742RQ6P;
 				ENABLE_HARDENED_RUNTIME = YES;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -252,7 +252,7 @@
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 31012021;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
-				DEVELOPMENT_TEAM = 8638U66227;
+				DEVELOPMENT_TEAM = 78C742RQ6P;
 				ENABLE_HARDENED_RUNTIME = YES;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",

@@ -337,61 +337,13 @@ int touchCallback(int device, Finger* data, int nFingers, double timestamp,
                     CGPoint pointerLocation = CGEventGetLocation(CGEventCreate(NULL));
                     
                     // One finger = left click
-                    bool isDoubleClick = (timestamp - lastClickTime) < 0.3f;
-                    bool isTripleClick = isDoubleClick && (timestamp - lastClickTime) < 0.3f;
+                    bool isDoubleClick = (timestamp - lastClickTime) < 3.0f;
+                    NSLog(@"timestamp    clicks: %f", (timestamp));
+                    NSLog(@"Time between clicks: %f", (timestamp - lastClickTime));
                     lastClickTime = timestamp;
-                    
-                    if (isTripleClick)
-                    {
-                        // Initiate selection drag mode after double click
-                        selectionStartPosition = pointerLocation;
-                        selectionDragMode = YES;
-                        dragActivationTime = CFAbsoluteTimeGetCurrent();
-                        
-                        // Send mouse down to start the selection
-                        CGEventRef mouseDown = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown,
-                                                                       pointerLocation, kCGMouseButtonLeft);
-                        CGEventPost(kCGHIDEventTap, mouseDown);
-                        //CFRelease(mouseDown);
-                        
-                        // Create a timer to check mouse movement for selection
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                            [NSTimer scheduledTimerWithTimeInterval:0.05
-                                                            repeats:YES
-                                                              block:^(NSTimer *timer) {
-                                if (!selectionDragMode) {
-                                    [timer invalidate];
-                                    return;
-                                }
-                                
-                                // Check if we've exceeded the drag timeout
-                                if (CFAbsoluteTimeGetCurrent() - dragActivationTime > dragTimeout) {
-                                    // Cancel the selection mode
-                                    CGPoint currentPos = CGEventGetLocation(CGEventCreate(NULL));
-                                    CGEventRef cancelEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp,
-                                                                                     currentPos, kCGMouseButtonLeft);
-                                    CGEventPost(kCGHIDEventTap, cancelEvent);
-                                    CFRelease(cancelEvent);
-                                    selectionDragMode = NO;
-                                    [timer invalidate];
-                                    return;
-                                }
-                                
-                                // Get current mouse position
-                                CGPoint currentPos = CGEventGetLocation(CGEventCreate(NULL));
-                                
-                                // Check if mouse has moved enough to trigger drag
-                                if (selectionDragMode) {
-                                    // Create and post a drag event
-                                    CGEventRef dragEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDragged,
-                                                                                   currentPos, kCGMouseButtonLeft);
-                                    CGEventPost(kCGHIDEventTap, dragEvent);
-                                    CFRelease(dragEvent);
-                                }
-                            }];
-                        });
-                    }
-                    else if (isDoubleClick) {
+
+                    if (isDoubleClick) {
+                        selectionDragMode = NO;
                         CGEventRef clickEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, pointerLocation, kCGMouseButtonLeft);
                         CGEventSetIntegerValueField(clickEvent, kCGMouseEventClickState, 2); // Double-click
                         CGEventSetIntegerValueField(clickEvent, kCGMouseEventPressure, 1);
@@ -409,6 +361,57 @@ int touchCallback(int device, Finger* data, int nFingers, double timestamp,
                         CGEventSetType(clickEvent, kCGEventLeftMouseUp);
                         CGEventPost(kCGHIDEventTap, clickEvent);
                         CFRelease(clickEvent);
+                        
+                        // select text mode
+                        {
+                            // Initiate selection drag mode after double click
+                            selectionStartPosition = pointerLocation;
+                            selectionDragMode = YES;
+                            dragActivationTime = CFAbsoluteTimeGetCurrent();
+                            
+                            // Send mouse down to start the selection
+                            CGEventRef mouseDown = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown,
+                                                                           pointerLocation, kCGMouseButtonLeft);
+                            CGEventPost(kCGHIDEventTap, mouseDown);
+                            //CFRelease(mouseDown);
+                            
+                            // Create a timer to check mouse movement for selection
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                [NSTimer scheduledTimerWithTimeInterval:0.05
+                                                                repeats:YES
+                                                                  block:^(NSTimer *timer) {
+                                    if (!selectionDragMode) {
+                                        [timer invalidate];
+                                        return;
+                                    }
+                                    
+                                    // Check if we've exceeded the drag timeout
+                                    if (CFAbsoluteTimeGetCurrent() - dragActivationTime > dragTimeout) {
+                                        // Cancel the selection mode
+                                        CGPoint currentPos = CGEventGetLocation(CGEventCreate(NULL));
+                                        CGEventRef cancelEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp,
+                                                                                         currentPos, kCGMouseButtonLeft);
+                                        CGEventPost(kCGHIDEventTap, cancelEvent);
+                                        CFRelease(cancelEvent);
+                                        selectionDragMode = NO;
+                                        [timer invalidate];
+                                        return;
+                                    }
+                                    
+                                    // Get current mouse position
+                                    CGPoint currentPos = CGEventGetLocation(CGEventCreate(NULL));
+                                    
+                                    // Check if mouse has moved enough to trigger drag
+                                    if (selectionDragMode) {
+                                        // Create and post a drag event
+                                        CGEventRef dragEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDragged,
+                                                                                       currentPos, kCGMouseButtonLeft);
+                                        CGEventPost(kCGHIDEventTap, dragEvent);
+                                        CFRelease(dragEvent);
+                                    }
+                                }];
+                            });
+                        }
                     }
                 } else if (nFingers == 2) {
                     // Two fingers = right click

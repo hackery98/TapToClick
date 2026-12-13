@@ -84,8 +84,6 @@ static double hostNow(void)
 
 #pragma mark Globals
 
-double touchStartTime;
-
 typedef NS_ENUM (NSInteger, TouchType) {
     zero,
     one,
@@ -93,20 +91,33 @@ typedef NS_ENUM (NSInteger, TouchType) {
     multi
 };
 TouchType state = zero;
-float touchStartX, touchEndX;
-float touchStartY, touchEndY;
-double lastClickTime = 0;
 
+// --- Per-touch state ---
+double touchStartTime;
+float touchStartX, touchEndX;     // finger position on the mouse surface (normalized)
+float touchStartY, touchEndY;
+CGPoint touchStartCursor;         // pointer location when the finger landed
 // A real button press happened during this touch -> macOS already delivered the
 // click, so we must not synthesize our own (that would double it).
 BOOL physicalPress = NO;
 // We have posted a synthetic event in this touch; once true, CGEventSourceButtonState
 // may reflect our own injected button, so stop treating it as a physical press.
 BOOL injectedThisTouch = NO;
+// This touch landed right after a tap at the same spot -> holding it means
+// "hold the button down" (tap-and-drag, like a trackpad).
+BOOL followsTap = NO;
 
-// Selection drag mode state
-BOOL selectionDragMode = NO;
-BOOL pendingDoubleClickDrag = NO; // After double-tap, keep finger-down to extend selection
+// --- Synthetic button-held state (tap then touch-and-hold) ---
+BOOL pressing = NO;
+int64_t pressClickState = 1;
+CGPoint lastDragPos;
+
+// --- Multi-click tracking ---
+int tapCount = 0;                 // consecutive taps at the same spot
+double lastTapTime = 0;           // host time of the last tap's lift
+CGPoint lastTapPos;
+// System double-click interval, read on the main thread at start.
+static double gDoubleClickInterval = 0.5;
 
 // Devices we registered the callback on (retained refs go stale after sleep /
 // Bluetooth reconnect, so we stop + unregister them before every re-attach).
@@ -146,6 +157,7 @@ static volatile BOOL gResetState = NO;
     // Drop any previously attached (possibly stale) devices before re-attaching,
     // and ask the callback thread to reset the state machine.
     [self detachAll];
+    gDoubleClickInterval = [NSEvent doubleClickInterval];
     gResetState = YES;
 
     // Attach to every external mouse (there may be more than one). They share the
@@ -240,7 +252,12 @@ void displayReconfigurationCallBack(CGDirectDisplayID display, CGDisplayChangeSu
 
 #pragma mark Touch handling
 
-// Helper: get current cursor location without leaking the event
+// Tuning (seconds / normalized surface units / screen points)
+static const double kTapMaxDuration = 0.3;   // longer touch is not a tap
+static const float  kTapMaxSwipe    = 0.08f; // finger slid on the surface (scroll) -> not a tap
+static const double kClickSlop      = 6.0;   // pointer moved more than this -> not the same spot
+static const double kTapDragWindow  = 0.3;   // re-touch within this after a tap -> tap-and-drag
+
 static inline CGPoint currentCursorLocation(void) {
     CGEventRef ev = CGEventCreate(NULL);
     CGPoint p = CGEventGetLocation(ev);
@@ -248,45 +265,86 @@ static inline CGPoint currentCursorLocation(void) {
     return p;
 }
 
-// Helper: end selection drag cleanly
-static inline void endSelectionDrag(void) {
-    if (!selectionDragMode) return;
-    CGPoint p = currentCursorLocation();
-    CGEventRef mouseUp = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, p, kCGMouseButtonLeft);
-    CGEventPost(kCGHIDEventTap, mouseUp);
-    CFRelease(mouseUp);
-    selectionDragMode = NO;
-    pendingDoubleClickDrag = NO;
+static inline double pointDistance(CGPoint a, CGPoint b) {
+    return hypot(a.x - b.x, a.y - b.y);
 }
 
-// Reset per-touch state when a finger session ends.
-static inline void endTouchSession(void) {
+static void postMouse(CGEventType type, CGPoint p, CGMouseButton button, int64_t clickState) {
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, type, p, button);
+    CGEventSetIntegerValueField(ev, kCGMouseEventClickState, clickState);
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
+}
+
+static void postRightClick(void) {
+    CGPoint p = currentCursorLocation();
+    postMouse(kCGEventRightMouseDown, p, kCGMouseButtonRight, 1);
+    postMouse(kCGEventRightMouseUp, p, kCGMouseButtonRight, 1);
+}
+
+// Release the synthetic held button, if any.
+static void endPress(void) {
+    if (!pressing) return;
+    postMouse(kCGEventLeftMouseUp, currentCursorLocation(), kCGMouseButtonLeft, pressClickState);
+    pressing = NO;
+}
+
+static void endTouchSession(void) {
     state = zero;
     touchStartTime = 0;
     physicalPress = NO;
     injectedThisTouch = NO;
+    followsTap = NO;
 }
 
-// Touch callback - handles tap, double-tap, and drag selection
-int touchCallback(MTDeviceRef device, Finger* data, int nFingers, double timestamp,
+// MultitouchSupport finger states. The Magic Mouse also reports fingers that are
+// hovering or have just lifted (BreakTouch / Linger); those must not count as touching.
+enum { kMTStateMakeTouch = 3, kMTStateTouching = 4 };
+#define kMaxFingers 16
+
+// Copy the fingers that are actually touching into `out`; return their count.
+static int filterTouching(const Finger* data, int n, Finger* out)
+{
+    int k = 0;
+    for (int i = 0; i < n && k < kMaxFingers; i++) {
+        if (data[i].state == kMTStateMakeTouch || data[i].state == kMTStateTouching) {
+            out[k++] = data[i];
+        }
+    }
+    return k;
+}
+
+// Semantics (mirrors a physical left button):
+//   tap                         -> click at the spot touched (caret placement)
+//   tap tap / tap tap tap       -> double / triple click (word / line selection),
+//                                  using the system double-click interval
+//   tap, then touch and hold    -> button held down while the finger stays;
+//                                  move the mouse to select, lift to release.
+//                                  After 2 taps this drags by word, like a real
+//                                  double-click-and-drag.
+//   two-finger tap              -> right click
+// A finger merely resting on the mouse (or scrolling) never presses the button.
+int touchCallback(MTDeviceRef device, Finger* rawData, int rawCount, double timestamp,
                   int frame)
 {
     @autoreleasepool {
+        Finger data[kMaxFingers];
+        int nFingers = filterTouching(rawData, rawCount, data);
 
         if (gResetState) {
             gResetState = NO;
-            endSelectionDrag();
+            endPress();
             endTouchSession();
-            pendingDoubleClickDrag = NO;
+            tapCount = 0;
         }
 
         // Host clock, not the device timestamp (which restarts after sleep).
         double now = hostNow();
 
         // A real press of either button means the OS is already producing the
-        // click; remember it so we don't synthesize a duplicate on lift. Only
-        // sample while we have not injected anything, otherwise our own synthetic
-        // button would register as a "physical" press.
+        // click; remember it so we don't synthesize a duplicate. Only sample while
+        // we have not injected anything, otherwise our own synthetic button would
+        // register as a "physical" press.
         if (!injectedThisTouch &&
             (CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft) ||
              CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonRight))) {
@@ -299,154 +357,101 @@ int touchCallback(MTDeviceRef device, Finger* data, int nFingers, double timesta
                     state = one;
                     touchStartTime = now;
                     injectedThisTouch = NO;
-                    Finger* f = &data[0];
-                    touchStartX = f->normalized.pos.x;
-                    touchStartY = f->normalized.pos.y;
-                    touchEndX = touchStartX;
-                    touchEndY = touchStartY;
-
-                    // If a double-tap just happened and finger landed again quickly,
-                    // start a double-click-drag (extend word selection).
-                    if (pendingDoubleClickDrag && !physicalPress && (now - lastClickTime) < 0.4f) {
-                        CGPoint p = currentCursorLocation();
-                        // Send second mouseDown with clickState=2 to start word-wise drag
-                        CGEventRef md = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, p, kCGMouseButtonLeft);
-                        CGEventSetIntegerValueField(md, kCGMouseEventClickState, 2);
-                        CGEventPost(kCGHIDEventTap, md);
-                        CFRelease(md);
-                        selectionDragMode = YES;
-                        injectedThisTouch = YES;
-                    }
-                    pendingDoubleClickDrag = NO;
-                }
-                else if (nFingers == 2) {
-                    // Two fingers = right click
-                    if (!physicalPress) {
-                        CGPoint p = currentCursorLocation();
-                        CGEventRef clickEvent = CGEventCreateMouseEvent(NULL, kCGEventRightMouseDown, p, kCGMouseButtonRight);
-                        CGEventPost(kCGHIDEventTap, clickEvent);
-                        CGEventSetType(clickEvent, kCGEventRightMouseUp);
-                        CGEventPost(kCGHIDEventTap, clickEvent);
-                        CFRelease(clickEvent);
-                    }
-                    state = multi;
-                } else if (nFingers > 2) {
+                    touchStartX = touchEndX = data[0].normalized.pos.x;
+                    touchStartY = touchEndY = data[0].normalized.pos.y;
+                    touchStartCursor = currentCursorLocation();
+                    followsTap = tapCount > 0 && !physicalPress &&
+                                 (now - lastTapTime) < MIN(kTapDragWindow, gDoubleClickInterval) &&
+                                 pointDistance(touchStartCursor, lastTapPos) <= kClickSlop;
+                } else if (nFingers >= 2) {
+                    if (nFingers == 2 && !physicalPress) postRightClick();
+                    tapCount = 0;
                     state = multi;
                 }
                 break;
 
             case multi:
-                if (nFingers == 0) {
-                    endSelectionDrag();
-                    endTouchSession();
-                }
+                if (nFingers == 0) endTouchSession();
                 break;
 
             case one:
                 if (nFingers == 0) {
-                    // Finger lifted
-                    double deltaTime = now - touchStartTime;
-
-                    // If we were in drag mode, just end it
-                    if (selectionDragMode) {
-                        endSelectionDrag();
+                    // Finger lifted.
+                    if (pressing) {
+                        endPress();
+                        tapCount = 0;
                         endTouchSession();
                         break;
                     }
 
-                    // A real physical click already fired; don't add our own.
-                    if (physicalPress) {
+                    CGPoint cursor = currentCursorLocation();
+                    float swipe = ABS(touchStartX - touchEndX) + ABS(touchStartY - touchEndY);
+                    BOOL isTap = !physicalPress &&
+                                 (now - touchStartTime) <= kTapMaxDuration &&
+                                 swipe <= kTapMaxSwipe &&
+                                 pointDistance(cursor, touchStartCursor) <= kClickSlop;
+                    if (!isTap) {
+                        tapCount = 0;
                         endTouchSession();
                         break;
                     }
 
-                    // Quick tap detection (not a long press or swipe)
-                    if (deltaTime > 0.3f) {
-                        endTouchSession();
-                        break;
-                    }
+                    // Same spot within the double-click interval -> next click in the series.
+                    BOOL continues = tapCount > 0 &&
+                                     (touchStartTime - lastTapTime) < gDoubleClickInterval &&
+                                     pointDistance(touchStartCursor, lastTapPos) <= kClickSlop;
+                    tapCount = continues ? tapCount + 1 : 1;
+                    int64_t clickState = ((tapCount - 1) % 3) + 1;
 
-                    float deltaSwipe = ABS(touchStartX - touchEndX) + ABS(touchStartY - touchEndY);
-                    if (deltaSwipe > 0.1f) {
-                        endTouchSession();
-                        break;
-                    }
-
-                    // It's a valid tap - send click event
-                    CGPoint pointerLocation = currentCursorLocation();
-                    bool isDoubleClick = (now - lastClickTime) < 0.3f;
-                    lastClickTime = now;
-
-                    if (isDoubleClick) {
-                        // Double tap -> double click (selects word); allow finger to land
-                        // again to extend the selection word-by-word.
-                        CGEventRef clickEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, pointerLocation, kCGMouseButtonLeft);
-                        CGEventSetIntegerValueField(clickEvent, kCGMouseEventClickState, 2);
-                        CGEventPost(kCGHIDEventTap, clickEvent);
-                        CGEventSetType(clickEvent, kCGEventLeftMouseUp);
-                        CGEventPost(kCGHIDEventTap, clickEvent);
-                        CFRelease(clickEvent);
-                        pendingDoubleClickDrag = YES;
-                    } else {
-                        // Single tap -> single click (caret placement)
-                        CGEventRef clickEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, pointerLocation, kCGMouseButtonLeft);
-                        CGEventSetIntegerValueField(clickEvent, kCGMouseEventClickState, 1);
-                        CGEventPost(kCGHIDEventTap, clickEvent);
-                        CGEventSetType(clickEvent, kCGEventLeftMouseUp);
-                        CGEventSetIntegerValueField(clickEvent, kCGMouseEventClickState, 1);
-                        CGEventPost(kCGHIDEventTap, clickEvent);
-                        CFRelease(clickEvent);
-                    }
-
+                    postMouse(kCGEventLeftMouseDown, touchStartCursor, kCGMouseButtonLeft, clickState);
+                    postMouse(kCGEventLeftMouseUp, touchStartCursor, kCGMouseButtonLeft, clickState);
+                    lastTapTime = now;
+                    lastTapPos = touchStartCursor;
                     endTouchSession();
 
-                } else if (nFingers == 2) {
-                    // Switch to two fingers = right click
-                    endSelectionDrag();
-                    if (!physicalPress) {
-                        CGPoint p = currentCursorLocation();
-                        CGEventRef clickEvent = CGEventCreateMouseEvent(NULL, kCGEventRightMouseDown, p, kCGMouseButtonRight);
-                        CGEventPost(kCGHIDEventTap, clickEvent);
-                        CGEventSetType(clickEvent, kCGEventRightMouseUp);
-                        CGEventPost(kCGHIDEventTap, clickEvent);
-                        CFRelease(clickEvent);
-                    }
-                    state = multi;
-
-                } else if (nFingers > 2) {
-                    endSelectionDrag();
+                } else if (nFingers >= 2) {
+                    endPress();
+                    if (nFingers == 2 && !physicalPress && !injectedThisTouch) postRightClick();
+                    tapCount = 0;
                     state = multi;
 
                 } else {
-                    // Still one finger - update position and check for drag
-                    Finger* f = &data[0];
-                    touchEndX = f->normalized.pos.x;
-                    touchEndY = f->normalized.pos.y;
+                    // Still one finger.
+                    touchEndX = data[0].normalized.pos.x;
+                    touchEndY = data[0].normalized.pos.y;
+                    CGPoint cursor = currentCursorLocation();
 
-                    double deltaTime = now - touchStartTime;
-                    float deltaMove = ABS(touchStartX - touchEndX) + ABS(touchStartY - touchEndY);
-
-                    // Enter drag mode if: held long enough AND moved enough, and the
-                    // user isn't already physically holding the button down.
-                    // Use the cursor position the OS is tracking (which follows the finger).
-                    if (!selectionDragMode && !physicalPress && deltaTime > 0.15f && deltaMove > 0.03f) {
-                        selectionDragMode = YES;
-                        injectedThisTouch = YES;
-                        CGPoint p = currentCursorLocation();
-                        CGEventRef mouseDown = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown,
-                                                                       p, kCGMouseButtonLeft);
-                        CGEventSetIntegerValueField(mouseDown, kCGMouseEventClickState, 1);
-                        CGEventPost(kCGHIDEventTap, mouseDown);
-                        CFRelease(mouseDown);
+                    if (pressing) {
+                        if (pointDistance(cursor, lastDragPos) > 0.5) {
+                            postMouse(kCGEventLeftMouseDragged, cursor, kCGMouseButtonLeft, pressClickState);
+                            lastDragPos = cursor;
+                        }
+                        break;
                     }
 
-                    // If in drag mode, send drag events following the cursor
-                    if (selectionDragMode) {
-                        CGPoint p = currentCursorLocation();
-                        CGEventRef dragEvent = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDragged,
-                                                                       p, kCGMouseButtonLeft);
-                        CGEventPost(kCGHIDEventTap, dragEvent);
-                        CFRelease(dragEvent);
+                    if (!followsTap || physicalPress) break;
+
+                    // Finger sliding on the surface is a scroll, not a drag.
+                    float swipe = ABS(touchStartX - touchEndX) + ABS(touchStartY - touchEndY);
+                    if (swipe > kTapMaxSwipe) {
+                        followsTap = NO;
+                        tapCount = 0;
+                        break;
+                    }
+
+                    // Held past tap duration, or mouse moved while touching -> it's a
+                    // press-and-hold, not another tap. Press at the spot touched.
+                    if ((now - touchStartTime) > kTapMaxDuration ||
+                        pointDistance(cursor, touchStartCursor) > kClickSlop) {
+                        pressClickState = ((tapCount - 1) % 3) + 1;
+                        postMouse(kCGEventLeftMouseDown, touchStartCursor, kCGMouseButtonLeft, pressClickState);
+                        pressing = YES;
+                        injectedThisTouch = YES;
+                        lastDragPos = touchStartCursor;
+                        if (pointDistance(cursor, touchStartCursor) > 0.5) {
+                            postMouse(kCGEventLeftMouseDragged, cursor, kCGMouseButtonLeft, pressClickState);
+                            lastDragPos = cursor;
+                        }
                     }
                 }
                 break;
